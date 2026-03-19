@@ -1,0 +1,38 @@
+Bluetooth Controller
+
+  Address:       88:66:5A:18:9A:E5
+  State:         On
+  Discoverable:  Off
+  Chipset:       BCM_4364B0
+  Firmware:      v122 c4438
+  Transport:     UART
+  Vendor:        0x004C (Apple)
+  Services:      Hands-Free, Media Controls, Stereo Audio, Keyboard/Mouse, Braille Display, LE Audio, Apple Audio, BLE, Serial
+
+Connected Devices
+
+  Magic Keyboard
+    Address:     64:0B:D7:16:F8:CF
+    Battery:     100%
+
+  Magic Mouse 2
+    Address:     A8:91:3D:42:17:85
+
+Nearby Devices
+
+  feather
+    Address:     48:D7:05:B4:DF:60
+    Signal:      -49 dBm  (Excellent: same room, line-of-sight)
+
+  shadow
+    Address:     C4:2A:D0:5E:B6:13
+    Signal:      -41 dBm  (Excellent: same room, line-of-sight)
+
+  sputnik
+    Address:     5C:AD:CF:B1:5B:96
+    Signal:      -48 dBm  (Excellent: same room, line-of-sight)
+
+Out of Range (Known) Devices
+
+  Help's MacBook Pro
+    Address:     80:E6:50:22:C6:ED

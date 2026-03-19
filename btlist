@@ -6,6 +6,31 @@
 #
 # Requires: bash 3.2+, macOS system_profiler (available on all macOS versions)
 # Compatible with: bash 3.2+, bash 4+, bash 5+, zsh
+#
+# Not compatible with dash or POSIX sh: uses herestrings (<<<) and pipefail,
+# which are bash/zsh extensions.
+#
+# Handles all known `system_profiler SPBluetoothDataType` output schemas:
+#
+#   Modern  (macOS 12 Monterey and later)
+#           Controller section: "Bluetooth Controller:"
+#           Device sections:    "Connected:" / "Not Connected:"
+#           Address format:     colon-separated  (88:66:5A:18:9A:E5)
+#
+#   Legacy  (macOS 11 Big Sur and earlier, back to at least OS X 10.7 Lion)
+#           Controller section: "Hardware, Features, and Settings:"
+#             (earlier still:   "Hardware Settings:" — same fields, shorter name)
+#           Device section:     "Devices (Paired, Configured, etc.):"
+#           Address format:     dash-separated  (48-D7-05-B4-DF-60)
+#           Devices carry a "Connected: Yes/No" field rather than being split
+#           into separate sections.
+#
+# The schema is detected automatically at runtime.
+#
+# Non-connected paired devices are split into two groups:
+#
+#   Nearby Devices — RSSI is present: device is paired and currently in radio range
+#   Out of Range (Known) Devices — RSSI is absent: device is paired but out of range or powered off
 
 set -euo pipefail
 
@@ -21,7 +46,17 @@ if ! command -v system_profiler >/dev/null 2>&1; then
 fi
 
 #
+# Gather data
+#
+
+output=$(system_profiler SPBluetoothDataType 2>/dev/null) || {
+  echo "btlist: Failed to retrieve Bluetooth data." >&2
+  exit 1
+}
+
+#
 # Signal quality — real-world BT/2.4 GHz engineering thresholds
+#
 # ≥ -50 dBm : Excellent — same room, line-of-sight, max throughput
 # ≥ -60 dBm : Good      — typical desktop/couch distance, all profiles stable
 # ≥ -70 dBm : Fair      — through walls; A2DP may glitch under load
@@ -41,6 +76,8 @@ bt_signal_label() {
 
 #
 # Translate service tokens to short human terms.
+# Accepts both the modern angle-bracket format:  < HFP A2DP HID >
+# and the legacy comma-separated format:         JL_A2DP, JL_SPP, JL_HFP
 # ACL is a low-level transport detail — omitted as not user-facing.
 # OPP (Object Push) = one-shot send; FTP (File Transfer Profile) = browse session.
 #
@@ -49,9 +86,18 @@ bt_decode_services() {
   local raw="$1"
   local tokens tok l out="" seen="" already
 
-  tokens=$(echo "$raw" | grep -oE '<[^>]+>' | tr -d '<>' | tr ' ' '\n' | grep -v '^$')
+  # Modern format: tokens inside < ... >
+  # Legacy format: bare comma-separated list (possibly with vendor prefixes like JL_)
+  if echo "$raw" | grep -q '<'; then
+    tokens=$(echo "$raw" | grep -oE '<[^>]+>' | tr -d '<>' | tr ' ' '\n' | grep -v '^$')
+  else
+    # Strip field name prefix, split on commas, trim whitespace
+    tokens=$(echo "$raw" | sed 's/^[^:]*: *//' | tr ',' '\n' | sed 's/^[[:space:]]*//' | grep -v '^$')
+  fi
 
   while IFS= read -r tok; do
+    # Strip vendor-specific prefixes (e.g. JL_A2DP → A2DP)
+    tok="${tok##*_}"
     case "$tok" in
       HFP)        l="Hands-Free"         ;;
       HSP)        l="Headset"            ;;
@@ -88,133 +134,410 @@ bt_decode_services() {
 }
 
 #
-# Device section parser
+# Translate legacy host-side service names to short human terms and
+# append their enabled/disabled state. Only surfaces services that are
+# listed (all are disabled-by-default; enabled ones are notable).
+# Input: the raw "Services:" block from a legacy system_profiler output.
+# Output: a single comma-joined line, e.g. "File Sharing (off), Internet Sharing (off)"
+#
+
+bt_decode_host_services() {
+  local block="$1"
+  local out="" name state label
+
+  # Each service is a 10-space-indented name followed by a State: field
+  while IFS= read -r line; do
+    local stripped="${line#"${line%%[! ]*}"}"
+    local indent=$(( ${#line} - ${#stripped} ))
+
+    if [ "$indent" -le 10 ] && [ -n "$stripped" ]; then
+      name="${stripped%:}"
+    elif [ "$indent" -gt 10 ]; then
+      case "$stripped" in
+        "State: "*)
+          state="${stripped#State: }"
+          case "$name" in
+            "Bluetooth File Transfer")  label="File Sharing (browse)"  ;;
+            "Bluetooth File Exchange")  label="File Sharing (receive)" ;;
+            "Bluetooth Internet Sharing") label="Internet Sharing"      ;;
+            *)                          label="$name"                  ;;
+          esac
+          case "$state" in
+            Enabled)  label="${label} (on)"  ;;
+            *)        label="${label} (off)" ;;
+          esac
+          [ -n "$out" ] && out="${out}, "
+          out="${out}${label}"
+          ;;
+      esac
+    fi
+  done <<< "$block"
+
+  echo "$out"
+}
+
+#
+# Normalise a raw address to colon-separated uppercase.
+# Legacy schemas use dashes: 48-D7-05-B4-DF-60 → 48:D7:05:B4:DF:60
+#
+
+bt_normalise_address() {
+  echo "$1" | tr '-' ':'
+}
+
+#
+# Extract a single field value from a block of text.
+# Usage: bt_field "Field Name:" "$block"
+# Matches the first occurrence; prints everything after the first ": ".
+#
+
+bt_field() {
+  local field="$1"
+  local block="$2"
+  echo "$block" | awk "/^ *${field}/ { sub(/^[^:]*: /,\"\"); print; exit }"
+}
+
+#
+# Schema detection
+#
+# "Bluetooth Controller:" was introduced in macOS 12 Monterey.
+# Earlier versions used "Hardware, Features, and Settings:" (Big Sur, Catalina,
+# Mojave, High Sierra, Sierra, El Capitan, Yosemite) or the even older
+# "Hardware Settings:" (Lion through Mavericks, circa 2011–2013).
+# All legacy variants share the same field names and device layout.
+#
+
+if echo "$output" | grep -q 'Bluetooth Controller:'; then
+  schema="modern"
+else
+  schema="legacy"
+fi
+
+# ===========================================================================
+# Modern schema — macOS 12 Monterey and later
 #
 # system_profiler indentation (4 spaces per level):
 #   4  spaces : "Bluetooth:"
-#   8  spaces : section headers ("Connected:", "Not Connected:")
-#   12 spaces : device names
-#   16 spaces : device fields (Address, RSSI, Battery Level, …)
+#   6  spaces : section headers ("Connected:", "Not Connected:", etc.)
+#   10 spaces : "Bluetooth Controller:"
+#   14 spaces : controller fields
+#   12 spaces : device names (under Connected / Not Connected)
+#   16 spaces : device fields
 #
-# Lines at indent <= 12 that are not known field keys are device names.
-# Lines at indent > 12 are fields belonging to the current device.
-#
+# Non-connected devices: RSSI present = in radio range (Nearby Devices);
+#                        RSSI absent  = out of range or off (Out of Range)
+# ===========================================================================
 
-bt_print_devices() {
-  local section="$1"
-  local show_rssi="$2"
-  local name="" address="" battery="" rssi=""
-  local found_any=false
-  local line stripped indent label
+if [ "$schema" = "modern" ]; then
 
-  # Flush the current device to stdout
-  # Called inline (not as a subshell) so it reads the locals directly
-  _flush() {
-    [ -z "$name" ] && return
-    found_any=true
-    printf "  %s\n" "$name"
-    [ -n "$address" ] && printf "    %-12s %s\n" "Address:" "$address"
-    if [ "$show_rssi" = "yes" ] && [ -n "$rssi" ]; then
-      label=$(bt_signal_label "$rssi")
-      printf "    %-12s %s dBm  (%s)\n" "Signal:" "$rssi" "$label"
+  #
+  # Controller info
+  #
+
+  ctrl_section=$(echo "$output" | awk '
+    /Bluetooth Controller:/ { f=1; next }
+    f && /^[[:space:]]{6}[^ ]/ { f=0 }
+    f')
+
+  ctrl_addr=$(      bt_field "Address:"          "$ctrl_section")
+  ctrl_state=$(     bt_field "State:"            "$ctrl_section")
+  ctrl_disc=$(      bt_field "Discoverable:"     "$ctrl_section")
+  ctrl_chipset=$(   bt_field "Chipset:"          "$ctrl_section")
+  ctrl_fw=$(        bt_field "Firmware Version:" "$ctrl_section")
+  ctrl_transport=$( bt_field "Transport:"        "$ctrl_section")
+  ctrl_vendor=$(    bt_field "Vendor ID:"        "$ctrl_section")
+  ctrl_svc_raw=$(   echo "$ctrl_section" | grep 'Supported services:')
+  ctrl_svc=$(bt_decode_services "$ctrl_svc_raw")
+
+  printf "Bluetooth Controller\n\n"
+  [ -n "$ctrl_addr"      ] && printf "  %-14s %s\n" "Address:"      "$(bt_normalise_address "$ctrl_addr")"
+  [ -n "$ctrl_state"     ] && printf "  %-14s %s\n" "State:"        "$ctrl_state"
+  [ -n "$ctrl_disc"      ] && printf "  %-14s %s\n" "Discoverable:" "$ctrl_disc"
+  [ -n "$ctrl_chipset"   ] && printf "  %-14s %s\n" "Chipset:"      "$ctrl_chipset"
+  [ -n "$ctrl_fw"        ] && printf "  %-14s %s\n" "Firmware:"     "$ctrl_fw"
+  [ -n "$ctrl_transport" ] && printf "  %-14s %s\n" "Transport:"    "$ctrl_transport"
+  [ -n "$ctrl_vendor"    ] && printf "  %-14s %s\n" "Vendor:"       "$ctrl_vendor"
+  [ -n "$ctrl_svc"       ] && printf "  %-14s %s\n" "Services:"     "$ctrl_svc"
+  printf "\n"
+
+  #
+  # Device section parser
+  #
+  # Lines at indent <= 12 are device names; lines at indent > 12 are fields.
+  # A trailing newline appended to the section ensures the last device flushes.
+  #
+
+  bt_print_devices() {
+    local section="$1"
+    local show_rssi="$2"
+    local name="" address="" battery="" rssi=""
+    local found_any=false
+    local line stripped indent label
+
+    _flush() {
+      [ -z "$name" ] && return
+      found_any=true
+      printf "  %s\n" "$name"
+      [ -n "$address" ] && printf "    %-12s %s\n" "Address:" "$(bt_normalise_address "$address")"
+      if [ "$show_rssi" = "yes" ] && [ -n "$rssi" ]; then
+        label=$(bt_signal_label "$rssi")
+        printf "    %-12s %s dBm  (%s)\n" "Signal:" "$rssi" "$label"
+      fi
+      [ -n "$battery" ] && printf "    %-12s %s\n" "Battery:" "$battery"
+      printf "\n"
+      name="" address="" battery="" rssi=""
+    }
+
+    while IFS= read -r line; do
+      if [ -z "${line// }" ]; then
+        _flush
+        continue
+      fi
+
+      stripped="${line#"${line%%[! ]*}"}"
+      indent=$(( ${#line} - ${#stripped} ))
+
+      if [ "$indent" -gt 12 ]; then
+        case "$stripped" in
+          Address:*)           address="${stripped#Address: }"         ;;
+          "Battery Level:"*)   battery="${stripped#Battery Level: }"   ;;
+          RSSI:*)              rssi="${stripped#RSSI: }"               ;;
+        esac
+      else
+        _flush
+        name="${stripped%:}"
+      fi
+    done <<< "${section}"$'\n'
+
+    if [ "$found_any" = false ]; then
+      printf "  None\n\n"
     fi
-    [ -n "$battery" ] && printf "    %-12s %s\n" "Battery:" "$battery"
-    printf "\n"
-    name="" address="" battery="" rssi=""
   }
 
-  # Trailing newline ensures the last device is always flushed
-  while IFS= read -r line; do
-    # Blank line — flush current device
-    if [ -z "${line// }" ]; then
-      _flush
-      continue
-    fi
+  #
+  # Slice connected section and split non-connected into Nearby Devices / Out of Range (Known) Devices.
+  # Anchored to exact 6-space indent of section headers so device name lines
+  # (12-space indent) never accidentally trigger the stop condition.
+  #
 
-    # Count leading spaces portably (no ${#} arithmetic on substrings in bash 3)
+  connected_section=$(echo "$output" | awk '
+    /^ {6}Connected:$/    { f=1; next }
+    /^ {6}Not Connected:/ { f=0 }
+    f')
+
+  # Parse all non-connected devices, bucket by RSSI presence
+  not_connected_section=$(echo "$output" | awk '
+    /^ {6}Not Connected:/ { f=1; next }
+    /^ {6}[A-Z]/          { f=0 }
+    f')
+
+  nearby_section=""
+  away_section=""
+  nc_name="" nc_address="" nc_rssi="" nc_battery=""
+
+  _nc_flush() {
+    [ -z "$nc_name" ] && return
+    local entry
+    entry="            ${nc_name}:"$'\n'
+    [ -n "$nc_address" ] && entry="${entry}                Address: ${nc_address}"$'\n'
+    [ -n "$nc_rssi"    ] && entry="${entry}                RSSI: ${nc_rssi}"$'\n'
+    [ -n "$nc_battery" ] && entry="${entry}                Battery Level: ${nc_battery}"$'\n'
+    if [ -n "$nc_rssi" ]; then
+      nearby_section="${nearby_section}${entry}"
+    else
+      away_section="${away_section}${entry}"
+    fi
+    nc_name="" nc_address="" nc_rssi="" nc_battery=""
+  }
+
+  while IFS= read -r line; do
+    [ -z "${line// }" ] && continue
+    stripped="${line#"${line%%[! ]*}"}"
+    indent=$(( ${#line} - ${#stripped} ))
+    if [ "$indent" -gt 12 ]; then
+      case "$stripped" in
+        Address:*)         nc_address="${stripped#Address: }"       ;;
+        RSSI:*)            nc_rssi="${stripped#RSSI: }"             ;;
+        "Battery Level:"*) nc_battery="${stripped#Battery Level: }" ;;
+      esac
+    else
+      _nc_flush
+      nc_name="${stripped%:}"
+    fi
+  done <<< "${not_connected_section}"$'\n'
+  _nc_flush
+
+  printf "Connected Devices\n\n"
+  bt_print_devices "$connected_section" "no"
+
+  printf "Nearby Devices\n\n"
+  bt_print_devices "$nearby_section" "yes"
+
+  printf "Out of Range (Known) Devices\n\n"
+  bt_print_devices "$away_section" "no"
+
+fi
+
+# ===========================================================================
+# Legacy schema — macOS 11 Big Sur and earlier (back to OS X 10.7 Lion)
+#
+# The controller section is headed "Hardware, Features, and Settings:" from
+# Yosemite (10.10) onward, and "Hardware Settings:" in Lion through Mavericks.
+# Both variants use identical field names, so we match either header.
+#
+# Paired devices appear under "Devices (Paired, Configured, etc.):" and carry
+# a "Connected: Yes/No" field; there are no separate Connected/Not Connected
+# sections. RSSI is present when a device is actively connected or in range.
+# Addresses use dashes instead of colons.
+#
+# Non-connected paired devices are split by RSSI presence:
+#   Nearby Devices — RSSI present: device is in radio range
+#   Out of Range — RSSI absent:  device is out of range or powered off
+#
+# The legacy "Services:" block describes host-side Bluetooth services
+# (what this Mac offers to other devices), surfaced as a single summary line.
+# ===========================================================================
+
+if [ "$schema" = "legacy" ]; then
+
+  #
+  # Controller info
+  #
+
+  ctrl_section=$(echo "$output" | awk '
+    /Hardware(, Features, and)? Settings:/ { f=1; next }
+    f && /^[[:space:]]+[A-Za-z]/ && !/^[[:space:]]{10}/ { f=0 }
+    f')
+
+  # "Hardware Settings:" (older) omits the name field; "Hardware, Features..."
+  # (newer legacy) includes it. Both are handled gracefully since bt_field
+  # returns empty string when a field is absent.
+  ctrl_name=$(      bt_field "Name:"                "$ctrl_section")
+  ctrl_addr=$(      bt_field "Address:"             "$ctrl_section")
+  ctrl_power=$(     bt_field "Bluetooth Power:"     "$ctrl_section")
+  ctrl_disc=$(      bt_field "Discoverable:"        "$ctrl_section")
+  ctrl_chipset=$(   bt_field "Chipset:"             "$ctrl_section")
+  ctrl_fw=$(        bt_field "Firmware Version:"    "$ctrl_section")
+  ctrl_transport=$( bt_field "Transport:"           "$ctrl_section")
+  ctrl_mfr=$(       bt_field "Manufacturer:"        "$ctrl_section")
+  ctrl_vendor=$(    bt_field "Vendor ID:"           "$ctrl_section")
+  ctrl_spec=$(      bt_field "Bluetooth Core Spec:" "$ctrl_section")
+
+  # Host-side services (what this Mac offers to other Bluetooth devices)
+  host_svc_section=$(echo "$output" | awk '
+    /^ {6}Services:$/     { f=1; next }
+    f && /^ {6}[A-Za-z]/  { f=0 }
+    f')
+  ctrl_host_svc=$(bt_decode_host_services "$host_svc_section")
+
+  printf "Bluetooth Controller\n\n"
+  [ -n "$ctrl_name"      ] && printf "  %-14s %s\n" "Name:"         "$ctrl_name"
+  [ -n "$ctrl_addr"      ] && printf "  %-14s %s\n" "Address:"      "$(bt_normalise_address "$ctrl_addr")"
+  [ -n "$ctrl_power"     ] && printf "  %-14s %s\n" "State:"        "$ctrl_power"
+  [ -n "$ctrl_disc"      ] && printf "  %-14s %s\n" "Discoverable:" "$ctrl_disc"
+  [ -n "$ctrl_chipset"   ] && printf "  %-14s %s\n" "Chipset:"      "$ctrl_chipset"
+  [ -n "$ctrl_fw"        ] && printf "  %-14s %s\n" "Firmware:"     "$ctrl_fw"
+  [ -n "$ctrl_transport" ] && printf "  %-14s %s\n" "Transport:"    "$ctrl_transport"
+  [ -n "$ctrl_mfr"       ] && printf "  %-14s %s\n" "Manufacturer:" "$ctrl_mfr"
+  [ -n "$ctrl_vendor"    ] && printf "  %-14s %s\n" "Vendor:"       "$ctrl_vendor"
+  [ -n "$ctrl_spec"      ] && printf "  %-14s %s\n" "BT Spec:"      "$ctrl_spec"
+  [ -n "$ctrl_host_svc"  ] && printf "  %-14s %s\n" "Sharing:"      "$ctrl_host_svc"
+  printf "\n"
+
+  #
+  # Paired device parser
+  #
+  # Devices are parsed into three buckets: connected / nearby / away.
+  # "Nearby Devices" = not connected but RSSI is present (in radio range).
+  # "Out of Range" = not connected and no RSSI (out of range or powered off).
+  #
+  # Indent reference (4 spaces per level):
+  #   6  spaces : "Devices (Paired, Configured, etc.):"
+  #   10 spaces : device names
+  #   14 spaces : device fields
+  #
+  # Lines at indent <= 10 are device names; lines at indent > 10 are fields.
+  # Device services use legacy comma-separated format decoded via bt_decode_services.
+  #
+
+  devices_section=$(echo "$output" | awk '
+    /Devices \(Paired/ { f=1; next }
+    f && /^[[:space:]]{6}[A-Za-z]/ { f=0 }
+    f')
+
+  local_connected=""
+  local_nearby=""
+  local_away=""
+  name="" address="" battery="" rssi="" connected_flag="" dev_svc_raw=""
+
+  _legacy_flush() {
+    [ -z "$name" ] && return
+    local entry label dev_svc
+    entry=$(printf "  %s\n" "$name")
+    [ -n "$address" ] && entry="${entry}$(printf "\n    %-12s %s" "Address:" "$(bt_normalise_address "$address")")"
+    if [ -n "$rssi" ]; then
+      label=$(bt_signal_label "$rssi")
+      entry="${entry}$(printf "\n    %-12s %s dBm  (%s)" "Signal:" "$rssi" "$label")"
+    fi
+    [ -n "$battery" ] && entry="${entry}$(printf "\n    %-12s %s" "Battery:" "$battery")"
+    if [ -n "$dev_svc_raw" ]; then
+      dev_svc=$(bt_decode_services "Services: ${dev_svc_raw}")
+      [ -n "$dev_svc" ] && entry="${entry}$(printf "\n    %-12s %s" "Services:" "$dev_svc")"
+    fi
+    entry="${entry}"$'\n'
+
+    if [ "$connected_flag" = "Yes" ]; then
+      local_connected="${local_connected}${entry}"$'\n'
+    elif [ -n "$rssi" ]; then
+      local_nearby="${local_nearby}${entry}"$'\n'
+    else
+      local_away="${local_away}${entry}"$'\n'
+    fi
+    name="" address="" battery="" rssi="" connected_flag="" dev_svc_raw=""
+  }
+
+  while IFS= read -r line; do
+    [ -z "${line// }" ] && continue
+
     stripped="${line#"${line%%[! ]*}"}"
     indent=$(( ${#line} - ${#stripped} ))
 
-    if [ "$indent" -gt 12 ]; then
-      # Field line
-      case "$stripped" in
-        Address:*)         address="${stripped#Address: }"          ;;
-        "Battery Level:"*) battery="${stripped#Battery Level: }"    ;;
-        RSSI:*)            rssi="${stripped#RSSI: }"                ;;
-      esac
-    else
-      # New device name — flush previous first
-      _flush
+    if [ "$indent" -le 10 ]; then
+      _legacy_flush
       name="${stripped%:}"
+    else
+      case "$stripped" in
+        Address:*)         address="${stripped#Address: }"       ;;
+        "Battery Level:"*) battery="${stripped#Battery Level: }" ;;
+        RSSI:*)            rssi="${stripped#RSSI: }"             ;;
+        "Connected: Yes"*) connected_flag="Yes"                  ;;
+        "Connected: No"*)  connected_flag="No"                   ;;
+        Services:*)        dev_svc_raw="${stripped#Services: }"  ;;
+      esac
     fi
-  done <<< "${section}"$'\n'
+  done <<< "${devices_section}"$'\n'
 
-  if [ "$found_any" = false ]; then
+  _legacy_flush
+
+  printf "Connected Devices\n\n"
+  if [ -z "$local_connected" ]; then
     printf "  None\n\n"
+  else
+    printf "%s" "$local_connected"
   fi
-}
 
-#
-# Gather data
-#
+  printf "Nearby Devices\n\n"
+  if [ -z "$local_nearby" ]; then
+    printf "  None\n\n"
+  else
+    printf "%s" "$local_nearby"
+  fi
 
-output=$(system_profiler SPBluetoothDataType 2>/dev/null) || {
-  echo "btlist: Failed to retrieve Bluetooth data." >&2
-  exit 1
-}
+  printf "Out of Range (Known) Devices\n\n"
+  if [ -z "$local_away" ]; then
+    printf "  None\n\n"
+  else
+    printf "%s" "$local_away"
+  fi
 
-#
-# Controller info
-#
-
-ctrl_section=$(echo "$output" | awk '
-  /Bluetooth Controller:/ { f=1; next }
-  f && /^[[:space:]]{6}[^ ]/ { f=0 }
-  f')
-
-ctrl_addr=$(     echo "$ctrl_section" | awk -F': ' '/Address:/          { $1=""; sub(/^ /,""); print }')
-ctrl_state=$(    echo "$ctrl_section" | awk -F': ' '/State:/            { $1=""; sub(/^ /,""); print }')
-ctrl_chipset=$(  echo "$ctrl_section" | awk -F': ' '/Chipset:/          { $1=""; sub(/^ /,""); print }')
-ctrl_fw=$(       echo "$ctrl_section" | awk -F': ' '/Firmware Version:/ { $1=""; sub(/^ /,""); print }')
-ctrl_transport=$(echo "$ctrl_section" | awk -F': ' '/Transport:/        { $1=""; sub(/^ /,""); print }')
-ctrl_vendor=$(   echo "$ctrl_section" | awk -F': ' '/Vendor ID:/        { $1=""; sub(/^ /,""); print }')
-ctrl_disc=$(     echo "$ctrl_section" | awk -F': ' '/Discoverable:/     { $1=""; sub(/^ /,""); print }')
-ctrl_svc_raw=$(  echo "$ctrl_section" | grep 'Supported services:')
-ctrl_svc=$(bt_decode_services "$ctrl_svc_raw")
-
-printf "Bluetooth Controller\n\n"
-[ -n "$ctrl_addr"      ] && printf "  %-14s %s\n" "Address:"      "$ctrl_addr"
-[ -n "$ctrl_state"     ] && printf "  %-14s %s\n" "State:"        "$ctrl_state"
-[ -n "$ctrl_disc"      ] && printf "  %-14s %s\n" "Discoverable:" "$ctrl_disc"
-[ -n "$ctrl_chipset"   ] && printf "  %-14s %s\n" "Chipset:"      "$ctrl_chipset"
-[ -n "$ctrl_fw"        ] && printf "  %-14s %s\n" "Firmware:"     "$ctrl_fw"
-[ -n "$ctrl_transport" ] && printf "  %-14s %s\n" "Transport:"    "$ctrl_transport"
-[ -n "$ctrl_vendor"    ] && printf "  %-14s %s\n" "Vendor:"       "$ctrl_vendor"
-[ -n "$ctrl_svc"       ] && printf "  %-14s %s\n" "Services:"     "$ctrl_svc"
-printf "\n"
-
-#
-# Slice device sections
-# Anchored to exact 6-space indent of section headers so device name lines
-# (12-space indent) never accidentally trigger the stop condition.
-#
-
-connected_section=$(echo "$output" | awk '
-  /^ {6}Connected:$/    { f=1; next }
-  /^ {6}Not Connected:/ { f=0 }
-  f')
-
-disconnected_section=$(echo "$output" | awk '
-  /^ {6}Not Connected:/ { f=1; next }
-  /^ {6}[A-Z]/          { f=0 }
-  f')
-
-#
-# Output
-#
-
-printf "Connected Devices\n\n"
-bt_print_devices "$connected_section" "no"
-
-printf "Nearby (Not Connected)\n\n"
-bt_print_devices "$disconnected_section" "yes"
+fi

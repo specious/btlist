@@ -1,0 +1,48 @@
+Bluetooth:
+
+      Apple Bluetooth Software Version: 8.0.5d7
+      Hardware, Features, and Settings:
+          Name: feather
+          Address: 48-D7-05-B4-DF-60
+          Bluetooth Low Energy Supported: Yes
+          Handoff Supported: Yes
+          Instant Hot Spot Supported: Yes
+          Manufacturer: Broadcom
+          Transport: USB
+          Chipset: 20702B0
+          Firmware Version: v150 c9318
+          Bluetooth Power: On
+          Discoverable: On
+          Connectable: Yes
+          Auto Seek Pointing: On
+          Remote wake: On
+          Vendor ID: 0x05AC
+          Product ID: 0x828F
+          Bluetooth Core Spec: 4.0 (0x6)
+          HCI Revision: 0x2466
+          LMP Version: 4.0 (0x6)
+          LMP Subversion: 0x4196
+          Device Type (Major): Computer
+          Device Type (Complete): Mac Portable
+          Composite Class Of Device: 0x38010C
+          Device Class (Major): 0x01
+          Device Class (Minor): 0x03
+          Service Class: 0x1C0
+          Auto Seek Keyboard: On
+      Services:
+          Bluetooth File Transfer:
+              Folder other devices can browse: ~/Public
+              When receiving items: Accept all without warning
+              State: Disabled
+          Bluetooth File Exchange:
+              Folder for accepted items: ~/Downloads
+              When other items are accepted: Save to location
+              When receiving items: Accept all without warning
+              State: Disabled
+          Bluetooth Internet Sharing:
+              State: Disabled
+      Incoming Serial Ports:
+          Bluetooth-Incoming-Port:
+              RFCOMM Channel: 3
+              Requires Authentication: No
+

@@ -1,0 +1,39 @@
+Bluetooth:
+
+      Bluetooth Controller:
+          Address: 88:66:5A:18:9A:E5
+          State: On
+          Chipset: BCM_4364B0
+          Discoverable: Off
+          Firmware Version: v122 c4438
+          Supported services: 0x392039 < HFP AVRCP A2DP HID Braille LEA AACP GATT SerialPort >
+          Transport: UART
+          Vendor ID: 0x004C (Apple)
+      Connected:
+          Magic Keyboard:
+              Address: 64:0B:D7:16:F8:CF
+              Vendor ID: 0x004C
+              Product ID: 0x0267
+              Battery Level: 100%
+              Firmware Version: 2.0.6
+              Minor Type: Keyboard
+              Services: 0x800020 < HID ACL >
+          Magic Mouse 2:
+              Address: A8:91:3D:42:17:85
+              Vendor ID: 0x004C
+              Product ID: 0x0269
+              Firmware Version: 3.1.1
+              Minor Type: Mouse
+              Services: 0x800020 < HID ACL >
+      Not Connected:
+          feather:
+              Address: 48:D7:05:B4:DF:60
+              RSSI: -49
+          Help's MacBook Pro:
+              Address: 80:E6:50:22:C6:ED
+          shadow:
+              Address: C4:2A:D0:5E:B6:13
+              RSSI: -41
+          sputnik:
+              Address: 5C:AD:CF:B1:5B:96
+              RSSI: -48

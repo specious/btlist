@@ -1,0 +1,25 @@
+Bluetooth Controller
+
+  Name:          feather
+  Address:       48:D7:05:B4:DF:60
+  State:         On
+  Discoverable:  On
+  Chipset:       20702B0
+  Firmware:      v150 c9318
+  Transport:     USB
+  Manufacturer:  Broadcom
+  Vendor:        0x05AC
+  BT Spec:       4.0 (0x6)
+  Sharing:       File Sharing (browse) (off), File Sharing (receive) (off), Internet Sharing (off)
+
+Connected Devices
+
+  None
+
+Nearby Devices
+
+  None
+
+Out of Range (Known) Devices
+
+  None
